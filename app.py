@@ -1,10 +1,12 @@
-import streamlit as st
-import cv2
 import tempfile
-import torch
+from contextlib import ExitStack
+from pathlib import Path
+
+import cv2
 import numpy as np
+import streamlit as st
+import torch
 from ultralytics import YOLO
-import os
 
 st.set_page_config(page_title="OHE Arc Detection Pipeline V5", layout="wide")
 
@@ -16,6 +18,18 @@ def get_device():
         return 'mps'
     else:
         return 'cpu'
+
+
+def read_output_video(path):
+    # A writer can open successfully and still produce an unplayable MP4.
+    video = cv2.VideoCapture(str(path))
+    try:
+        if not video.isOpened() or not video.read()[0]:
+            raise RuntimeError("The output video contains no readable frames.")
+    finally:
+        video.release()
+    return path.read_bytes()
+
 
 st.title("OHE Arc Detection V5 - Hybrid Vision Pipeline")
 st.markdown("""
@@ -33,40 +47,47 @@ video_upload = st.sidebar.file_uploader("Upload Video", type=["mp4", "avi", "mov
 conf_threshold = st.sidebar.slider("Confidence Threshold", 0.0, 1.0, 0.75, 0.05)
 process_button = st.sidebar.button("Process Video")
 
-if "processed_video" not in st.session_state:
-    st.session_state.processed_video = None
-
 if process_button:
+    st.session_state.processed_video = None
     if model_upload is None or video_upload is None:
         st.error("Please upload both a model (.pt) and a video file before processing.")
     else:
-        with st.spinner("Processing video through the Hybrid Pipeline..."):
-            tmp_model_file = tempfile.NamedTemporaryFile(delete=False, suffix=".pt")
-            tmp_model_file.write(model_upload.read())
-            tmp_model_file.close()
-            model_path = tmp_model_file.name
+        try:
+            spinner = st.spinner("Processing video through the Hybrid Pipeline...")
+            with spinner, tempfile.TemporaryDirectory() as tmp_dir, ExitStack() as streams:
+                model_path = Path(tmp_dir) / "model.pt"
+                video_path = Path(tmp_dir) / "input.mp4"
+                output_path = Path(tmp_dir) / "output.mp4"
+                model_path.write_bytes(model_upload.getvalue())
+                video_path.write_bytes(video_upload.getvalue())
 
-            tmp_video_file = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
-            tmp_video_file.write(video_upload.read())
-            tmp_video_file.close()
-            video_path = tmp_video_file.name
-
-            output_path = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4").name
-            
-            try:
-                model = YOLO(model_path)
-                model.to(get_device())
-
-                cap = cv2.VideoCapture(video_path)
-                width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                cap = cv2.VideoCapture(str(video_path))
+                streams.callback(cap.release)
+                if not cap.isOpened():
+                    raise ValueError("Could not open the uploaded video.")
                 fps = cap.get(cv2.CAP_PROP_FPS)
-                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                if not np.isfinite(fps) or fps <= 0:
+                    raise ValueError("The uploaded video has an invalid frame rate.")
+                ret, frame = cap.read()
+                if not ret:
+                    raise ValueError("The uploaded video contains no readable frames.")
+                height, width = frame.shape[:2]
+                total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
                 total_pixels = width * height
-                
+
+                # Keep both dimensions of the combined MP4 frame even.
+                panel_size = (width // 2, 2 * (height // 4))
+                if min(panel_size) < 1:
+                    raise ValueError("The video is too small for side-by-side output.")
+                output_size = (2 * panel_size[0], panel_size[1])
                 fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-                # Initialize writer with full width but half height for side-by-side
-                out = cv2.VideoWriter(output_path, fourcc, fps, (width, height // 2))
+                out = cv2.VideoWriter(str(output_path), fourcc, fps, output_size)
+                streams.callback(out.release)
+                if not out.isOpened():
+                    raise RuntimeError("Could not open the MP4 video writer.")
+
+                model = YOLO(str(model_path))
+                model.to(get_device())
 
                 # --- MASKS SETUP ---
                 cyan_bg = np.full((height, width, 3), (255, 255, 0), dtype=np.uint8)
@@ -95,11 +116,7 @@ if process_button:
                 
                 frame_count = 0
                 
-                while cap.isOpened():
-                    ret, frame = cap.read()
-                    if not ret:
-                        break
-                    
+                while ret:
                     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
                     
                     plasma_mask = cv2.inRange(hsv, lower_plasma, upper_plasma)
@@ -143,8 +160,8 @@ if process_button:
 
                     # Create a side-by-side view of the original and the AI input
                     # Resize to fit display nicely
-                    report_resized = cv2.resize(report_frame, (width // 2, height // 2))
-                    ai_v_resized = cv2.resize(ai_v, (width // 2, height // 2))
+                    report_resized = cv2.resize(report_frame, panel_size)
+                    ai_v_resized = cv2.resize(ai_v, panel_size)
                     combined_frame = np.hstack((report_resized, ai_v_resized))
                     
                     out.write(combined_frame)
@@ -156,27 +173,19 @@ if process_button:
                     frame_count += 1
                     if total_frames > 0:
                         progress_bar.progress(min(frame_count / total_frames, 1.0))
+                    ret, frame = cap.read()
 
-                cap.release()
-                out.release()
-                st.success("Hybrid processing complete!")
-                st.session_state.processed_video = output_path
+                streams.close()  # Finalize the MP4 before reading it back.
+                video_bytes = read_output_video(output_path)
+            st.session_state.processed_video = video_bytes
+            st.success("Hybrid processing complete!")
+        except Exception as e:
+            st.error(f"An error occurred: {e}")
 
-            except Exception as e:
-                st.error(f"An error occurred: {e}")
-            finally:
-                if os.path.exists(model_path):
-                    os.remove(model_path)
-                if os.path.exists(video_path):
-                    os.remove(video_path)
-
-if st.session_state.processed_video:
-    with open(st.session_state.processed_video, "rb") as file:
-        video_bytes = file.read()
-    
+if st.session_state.get("processed_video"):
     st.download_button(
         label="Download Annotated Video",
-        data=video_bytes,
+        data=st.session_state.processed_video,
         file_name="annotated_video.mp4",
         mime="video/mp4"
     )
